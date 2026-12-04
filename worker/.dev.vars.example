@@ -1,0 +1,8 @@
+# 本地开发变量（wrangler dev 自动读取）。键名与 wrangler.jsonc vars 一致；
+# 复制为 .dev.vars 后按需修改。生产环境用 wrangler secret/vars。
+SUB2CLASH_META_TEMPLATE=https://raw.githubusercontent.com/bestnite/sub2clash/refs/heads/main/templates/template_meta.yaml
+SUB2CLASH_CLASH_TEMPLATE=https://raw.githubusercontent.com/bestnite/sub2clash/refs/heads/main/templates/template_clash.yaml
+SUB2CLASH_REQUEST_RETRY_TIMES=3
+SUB2CLASH_CACHE_EXPIRE=300
+SUB2CLASH_LOG_LEVEL=debug
+SUB2CLASH_SHORT_LINK_LENGTH=6

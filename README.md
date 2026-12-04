@@ -3,6 +3,12 @@
 将订阅链接转换为 Clash、Clash.Meta 配置  
 [预览](https://clash.nite07.com/)
 
+> **Cloudflare Workers 迁移（进行中）**：`worker/` 目录为 Go 版的 TypeScript 完全重写实现
+> （Hono + eemeli/yaml + D1 + Cache API，158 测试全绿，本地 wrangler dev 验证通过）。
+> 迁移计划、实现容差清单与部署 runbook 见
+> [docs/refactor-cloudflare-workers.md](./docs/refactor-cloudflare-workers.md)。
+> 当前生产部署仍为 Go 版（双轨对照期）。
+
 ## 特性
 
 - 开箱即用的规则、策略组配置

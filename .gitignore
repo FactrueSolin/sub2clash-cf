@@ -9,3 +9,6 @@ config.yml
 config.json
 .codex
 .worktrees/
+node_modules
+.wrangler
+.dev.vars
