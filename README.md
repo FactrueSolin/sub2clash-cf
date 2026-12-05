@@ -3,17 +3,11 @@
 将订阅链接转换为 Clash、Clash.Meta 配置  
 [预览](https://clash.nite07.com/)
 
-> **本仓库提供两种实现**：
->
-> - **Cloudflare Workers 版（推荐的部署方式）**：`worker/` 目录，原版 Go 服务的完全
->   TypeScript 重写（Hono + D1 + Cache API + Static Assets），158 测试全绿，
->   本地 `wrangler dev` 全链路验证通过。部署方式见下文「部署 → 方式一」，
->   与原版差异见「与原版区别」。
-> - **原版 Go 服务**：完整保留在仓库根目录，Docker/二进制照旧运行，
->   用于并行对照与回滚。
->
-> 迁移计划、实现容差清单与完整部署 runbook 见
-> [docs/refactor-cloudflare-workers.md](./docs/refactor-cloudflare-workers.md)。
+> 本仓库是基于原版 [bestnite/sub2clash](https://github.com/bestnite/sub2clash)（Go 版）
+> 重写的 **Cloudflare Workers 实现**：`worker/` 目录为完全 TypeScript 重写
+> （Hono + D1 + Cache API + Static Assets），158 测试全绿，本地 `wrangler dev`
+> 全链路验证通过。与原版差异见「与原版区别」；迁移计划、实现容差清单与
+> 完整部署 runbook 见 [docs/refactor-cloudflare-workers.md](./docs/refactor-cloudflare-workers.md)。
 
 ## 特性
 
@@ -35,16 +29,16 @@
 
 ## 使用
 
-### 部署
-
-#### 方式一：Cloudflare Workers（推荐）
+### 部署（Cloudflare Workers）
 
 无服务器部署：Worker 运行在 Cloudflare 边缘网络，短链数据存 D1，前端走
 Static Assets，订阅缓存用 Cache API。部署后获得 `*.workers.dev` 子域名，
 也可绑定自己的域名。
 
-前置：Cloudflare 账户（建议 Workers Paid 计划）与
-[wrangler CLI](https://developers.cloudflare.com/workers/wrangler/)。
+前置：Cloudflare 账户与 [wrangler CLI](https://developers.cloudflare.com/workers/wrangler/)。
+
+> **必须使用 Workers Paid 计划**：订阅解析/转换管线的 CPU 时间约 300ms，
+> 超出免费版每请求 10ms 的 CPU 限额，免费版会被直接终止请求。
 
 **一次性开通**
 
@@ -73,14 +67,6 @@ pnpm deploy        # 即 wrangler deploy
 
 配置项全部是公开值，由 `worker/wrangler.jsonc` 的 `vars` 提供，**无需 secrets**。
 
-**部署后验证清单**
-
-1. `GET /` 返回前端页面；`GET /assets/*` 静态资源正常。
-2. `GET /convert/<base64>`：单订阅 → YAML + `subscription-userinfo` 响应头；多订阅合并；`nodeList` 模式。
-3. 短链全流程：`POST /short`（自动 ID + 自定义 ID）→ `GET /s/:id?password=` → `PUT /short` → `GET /short/:id` → `DELETE /short/:id`。
-4. 缓存：同一订阅第二次请求命中缓存；`refresh=true` 绕过。
-5. 错误路径：非法 base64、sub/proxy 全空、ruleProvider 重名——错误文案与 Go 版逐字一致。
-
 **本地开发**
 
 ```bash
@@ -93,71 +79,20 @@ pnpm test                                         # 158 个测试
 pnpm smoke                                        # 冒烟：短链全流程 + 真实模板拉取 + 缓存命中
 ```
 
-#### 方式二：原版部署（Docker / 二进制）
-
-- [docker compose](./compose.yml)
-- 运行[二进制文件](https://github.com/bestnite/sub2clash/releases/latest)
-
-##### Reverse proxy under a subpath
-
-The same build supports both `/` and a subpath such as `/sub2clash/`.
-Redirect the path without a trailing slash, and strip the prefix before
-forwarding requests to sub2clash:
-
-```nginx
-location = /sub2clash {
-    return 308 /sub2clash/$is_args$args;
-}
-
-location /sub2clash/ {
-    # The trailing slash strips /sub2clash/ from the upstream request.
-    proxy_pass http://127.0.0.1:8011/;
-    proxy_set_header Host $host;
-    proxy_set_header X-Real-IP $remote_addr;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto $scheme;
-}
-```
-
-Open `https://www.example.com/sub2clash/`. Assets, API requests, conversion
-links, and short links stay under this prefix. No application configuration
-or separate frontend build is required. The trailing-slash redirect is required
-so the browser resolves relative assets inside the subpath.
-
 ### 配置
 
-支持多种配置方式，按优先级排序：
+配置由 `worker/wrangler.jsonc` 的 `vars`（生产）或 `worker/.dev.vars`（本地）
+提供，变量名沿用原版的 `SUB2CLASH_*` 前缀；未设置的使用内置默认值。
+本地开发可复制 `worker/.dev.vars.example` 为 `.dev.vars` 按需修改。
 
-1. **配置文件**：支持多种格式（YAML、JSON），按以下优先级搜索：
-   - `config.yaml` / `config.yml`
-   - `config.json`
-   - `sub2clash.yaml` / `sub2clash.yml`
-   - `sub2clash.json`
-2. **环境变量**：使用 `SUB2CLASH_` 前缀，例如 `SUB2CLASH_ADDRESS=0.0.0.0:8011`
-3. **默认值**：内置默认配置
-
-| 配置项                | 环境变量                        | 说明                                    | 默认值                                                                                               |
-| --------------------- | ------------------------------- | --------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| address               | SUB2CLASH_ADDRESS               | 服务监听地址                            | `0.0.0.0:8011`                                                                                       |
-| meta_template         | SUB2CLASH_META_TEMPLATE         | 默认 meta 模板 URL                      | `https://raw.githubusercontent.com/bestnite/sub2clash/refs/heads/main/templates/template_meta.yaml`  |
-| clash_template        | SUB2CLASH_CLASH_TEMPLATE        | 默认 clash 模板 URL                     | `https://raw.githubusercontent.com/bestnite/sub2clash/refs/heads/main/templates/template_clash.yaml` |
-| request_retry_times   | SUB2CLASH_REQUEST_RETRY_TIMES   | 请求重试次数                            | `3`                                                                                                  |
-| request_max_file_size | SUB2CLASH_REQUEST_MAX_FILE_SIZE | 请求文件最大大小（byte）                | `1048576`                                                                                            |
-| cache_expire          | SUB2CLASH_CACHE_EXPIRE          | 订阅缓存时间（秒）                      | `300`                                                                                                |
-| log_level             | SUB2CLASH_LOG_LEVEL             | 日志等级：`debug`,`info`,`warn`,`error` | `info`                                                                                               |
-| short_link_length     | SUB2CLASH_SHORT_LINK_LENGTH     | 短链长度                                | `6`                                                                                                  |
-
-> **Workers 版注意**：没有配置文件，配置由 `worker/wrangler.jsonc` 的 `vars`
-> （生产）或 `worker/.dev.vars`（本地）提供，变量名与上表完全一致。上表中的
-> `address`（平台决定监听方式）与 `request_max_file_size`（原版死配置，代码中
-> 无任何读取点）Workers 版不携带。
-
-#### 配置文件示例
-
-参考示例文件：
-
-- [config.example.yaml](./config.example.yaml) - YAML 格式
-- [config.example.json](./config.example.json) - JSON 格式
+| 配置项              | 环境变量                        | 说明                                    | 默认值                                                                                               |
+| ------------------- | ------------------------------- | --------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| meta_template       | SUB2CLASH_META_TEMPLATE         | 默认 meta 模板 URL                      | `https://raw.githubusercontent.com/bestnite/sub2clash/refs/heads/main/templates/template_meta.yaml`  |
+| clash_template      | SUB2CLASH_CLASH_TEMPLATE        | 默认 clash 模板 URL                     | `https://raw.githubusercontent.com/bestnite/sub2clash/refs/heads/main/templates/template_clash.yaml` |
+| request_retry_times | SUB2CLASH_REQUEST_RETRY_TIMES   | 请求重试次数                            | `3`                                                                                                  |
+| cache_expire        | SUB2CLASH_CACHE_EXPIRE          | 订阅缓存时间（秒）                      | `300`                                                                                                |
+| log_level           | SUB2CLASH_LOG_LEVEL             | 日志等级：`debug`,`info`,`warn`,`error` | `info`                                                                                               |
+| short_link_length   | SUB2CLASH_SHORT_LINK_LENGTH     | 短链长度                                | `6`                                                                                                  |
 
 ### API
 
@@ -223,7 +158,8 @@ so the browser resolves relative assets inside the subpath.
 
 ## 与原版区别
 
-Workers 版是对原版 Go 服务的**完全重写**，目标是**行为等价**：API 契约（路径、
+Workers 版是基于原版 [bestnite/sub2clash](https://github.com/bestnite/sub2clash)（Go 版）
+的**完全重写**（原版 Go 代码完整保留在仓库根目录），目标是**行为等价**：API 契约（路径、
 方法、请求/响应格式、状态码）、错误文案（自有文案逐字移植）与 YAML 输出逐项
 对齐，Go 版全部测试已移植（解析器 93 例 + 转换管线 7 例 + 路由契约 21 例 +
 YAML/工具/国家匹配 37 例 = 158 例，全绿）。
