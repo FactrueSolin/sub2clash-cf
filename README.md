@@ -186,7 +186,13 @@ YAML/工具/国家匹配 37 例 = 158 例，全绿）。
 - 国家组排序用 `Intl.Collator('zh')`（CLDR 拼音序，与 Go x/text zh collation 同类），仅影响组展示顺序。
 
 完整 11 项容差清单与未验证项（E2E 字节级 diff 需有 Go 环境的机器录 golden
-fixtures）见 [docs/refactor-cloudflare-workers.md §4.8](./docs/refactor-cloudflare-workers.md)。
+fixtures）见 [docs/refactor-cloudflare-workers.md §4.8](./docs/refactor-cloudflare-workers.md).
+
+## 社区项目
+
+以下项目由社区独立维护，不属于本仓库，功能与实现可能与本项目存在差异：
+
+- [sub2clash-cf](https://github.com/FactrueSolin/sub2clash-cf)：Cloudflare Workers 实现（TypeScript 重写），短链存于 D1，订阅缓存使用 Cache API，以静态资源形式托管前端，适合无服务器部署。[演示](https://clash.sereniblue.com/)
 
 ## 开发
 
