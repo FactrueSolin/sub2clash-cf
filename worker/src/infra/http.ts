@@ -9,6 +9,7 @@
 // TS 版同样不检查。
 
 import { newNetworkRequestError, newNetworkResponseError } from '../core/errors';
+import { assertPublicUrl, OutboundBlockedError } from './ssrf';
 
 const MIN_WAIT_MS = 100;
 const MAX_WAIT_MS = 2000;
@@ -34,16 +35,61 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/** 对应 resty.SetRetryCount(n)：首次尝试 + 最多 n 次重试。 */
+/** 重定向上限，对齐上游 validateRedirectTarget 的 `len(via) >= 10`。 */
+const MAX_REDIRECTS = 10;
+
+function isRedirectStatus(status: number): boolean {
+  return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+}
+
+/** 把重定向 Location 按当前 URL 解析为绝对 URL（标准 RFC 解析；此路径非 parity 关键，可用 WHATWG URL）。 */
+function resolveRedirect(currentUrl: string, location: string): string {
+  try {
+    return new URL(location, currentUrl).toString();
+  } catch {
+    throw new OutboundBlockedError('', 'invalid redirect Location');
+  }
+}
+
+/**
+ * 拉取 URL，手动跟随重定向并对每一跳经 SSRF 守卫复验（对齐上游 validateRedirectTarget：
+ * 逐跳校验 + 最多 10 跳）。初始 URL 已由调用方校验。被拦目标抛 OutboundBlockedError（不重试）。
+ * 注：与 fetch 自动跟随不同，此处各跳保持原方法（sub2clash 仅用 GET/HEAD；303 转 GET 的
+ * 罕见场景未特殊处理，见计划 §3.3）。
+ */
+async function fetchFollowingRedirects(url: string, init: RequestInit): Promise<Response> {
+  let currentUrl = url;
+  for (let hops = 0; ; hops++) {
+    const resp = await fetch(currentUrl, { ...init, redirect: 'manual' });
+    if (!isRedirectStatus(resp.status)) {
+      return resp;
+    }
+    const location = resp.headers.get('location');
+    if (location === null || location === '') {
+      return resp; // 3xx 无 Location：按原样返回
+    }
+    if (hops >= MAX_REDIRECTS) {
+      throw new OutboundBlockedError('', `stopped after ${MAX_REDIRECTS} redirects`);
+    }
+    const nextUrl = resolveRedirect(currentUrl, location);
+    assertPublicUrl(nextUrl); // 逐跳复验；可能抛 OutboundBlockedError
+    currentUrl = nextUrl;
+  }
+}
+
+/** 对应 resty.SetRetryCount(n)：首次尝试 + 最多 n 次重试。
+ *  出站目标先经 SSRF 守卫校验（对齐上游 v1.1.5，见 docs/worker-ssrf-upgrade-plan.md）；
+ *  被拦目标与重定向上限错误直接抛出、不进重试。 */
 export async function fetchWithRetry(
   url: string,
   init: RequestInit,
   retryTimes: number,
 ): Promise<Response> {
+  assertPublicUrl(url);
   let lastError: unknown;
   for (let attempt = 0; attempt <= retryTimes; attempt++) {
     try {
-      const resp = await fetch(url, init);
+      const resp = await fetchFollowingRedirects(url, init);
       const status = resp.status;
       const shouldRetry =
         status === 429 || (status >= 500 && status !== 501);
@@ -53,6 +99,7 @@ export async function fetchWithRetry(
       }
       return resp;
     } catch (e) {
+      if (e instanceof OutboundBlockedError) throw e; // 策略拦截/重定向上限：不重试
       lastError = e;
       if (attempt < retryTimes) {
         await sleep(retryWaitMs(attempt, null));

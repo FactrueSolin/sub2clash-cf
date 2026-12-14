@@ -461,6 +461,7 @@ node scripts/smoke.mjs           # 冒烟：短链全流程 + 真实模板拉取
 | 9 | IntOrString 的 null 端口 | 订阅 YAML 中 `port:`（null）——Go 行为依赖 d.null 对非可空类型报错的细节；TS 版直接报错触发回退链，结果一致（回退） |
 | 10 | 模板 URL 重序列化 | Go `uri.String()` 会做转义归一化/默认端口处理；TS 版仅小写化 scheme、其余原样。现实模板 URL（https 普通链接）两者一致 |
 | 11 | gin 校验错误文案 | POST/PUT /short 的 binding 错误用 gin 的固定文案（`Error:Field validation for 'X' failed on the 'required' tag`）逐字复现；多字段同时缺失时 gin 的拼接顺序未对齐（报第一个） |
+| 12 | SSRF 出站守卫（对齐上游 v1.1.5） | Worker 版在 `fetchWithRetry` 出口以语法级守卫（`infra/ssrf.ts`）拦截 环回/私网/链路本地/metadata/CGNAT/基准段/userinfo/非 http(s) 目标，并重定向逐跳复验（≤10 跳），对齐上游 v1.1.5 拦截语义；被拦目标由现有路径包装为 `SUBSCRIPTION_LOAD_FAILED`/`TEMPLATE_LOAD_FAILED`/`NETWORK_REQUEST_FAILED`（API 可见错误码与上游路径一致），日志复用 `load subscription failed`/`load template failed`。**有意差异**：① 无拨号时 IP 钉选 / 无 DoH（Workers 无 DNS API，依托 Cloudflare 平台连接层 SSRF 兜底）；②「主机名解析到私网 IP」由平台保障、应用层守卫不覆盖（错误文案不同但同样被拦）；③ userinfo 一律拒（较 Go 初始请求行为略严）；④ 重定向各跳保持原方法（303→GET 罕见场景未特殊处理）。详见 `docs/worker-ssrf-upgrade-plan.md` |
 
 **未验证项（需后续环境）**：
 
