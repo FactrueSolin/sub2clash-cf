@@ -5,9 +5,10 @@
 
 > 本仓库是基于原版 [bestnite/sub2clash](https://github.com/bestnite/sub2clash)（Go 版）
 > 重写的 **Cloudflare Workers 实现**：`worker/` 目录为完全 TypeScript 重写
-> （Hono + D1 + Cache API + Static Assets），158 测试全绿，本地 `wrangler dev`
+> （Hono + D1 + Cache API + Static Assets + Durable Objects），206 测试全绿，本地 `wrangler dev`
 > 全链路验证通过。与原版差异见「与原版区别」；迁移计划、实现容差清单与
-> 完整部署 runbook 见 [docs/refactor-cloudflare-workers.md](./docs/refactor-cloudflare-workers.md)。
+> 完整部署 runbook 见 [docs/refactor-cloudflare-workers.md](./docs/refactor-cloudflare-workers.md)；
+> 渲染管线迁移到 Durable Object（免费版可用）的方案与实现记录见 [docs/worker-do-render-plan.md](./docs/worker-do-render-plan.md)。
 
 ## 特性
 
@@ -37,8 +38,10 @@ Static Assets，订阅缓存用 Cache API。部署后获得 `*.workers.dev` 子�
 
 前置：Cloudflare 账户与 [wrangler CLI](https://developers.cloudflare.com/workers/wrangler/)。
 
-> **必须使用 Workers Paid 计划**：订阅解析/转换管线的 CPU 时间约 300ms，
-> 超出免费版每请求 10ms 的 CPU 限额，免费版会被直接终止请求。
+> **Workers Free（免费）计划可用**：CPU 密集的渲染管线（模板解析、节点解析、
+> YAML 序列化）运行在 Durable Object（每请求 CPU 上限 30 秒），Worker 自身只做
+> 路由与网络 I/O，CPU 开销远低于免费版每请求 10ms 的限额。
+> 免费版配额：Worker 100k 请求/天、Durable Object 100k 请求/天；Paid 计划同样可用。
 
 **一次性开通**
 
@@ -75,7 +78,7 @@ cd worker
 cp .dev.vars.example .dev.vars                    # 可选；不改则用 wrangler.jsonc 的 vars
 wrangler d1 migrations apply sub2clash --local    # 注意：wrangler dev 不会自动应用迁移
 pnpm dev                                          # 本地 Worker + 本地 D1 + 静态资产
-pnpm test                                         # 158 个测试
+pnpm test                                         # 206 个测试
 pnpm smoke                                        # 冒烟：短链全流程 + 真实模板拉取 + 缓存命中
 ```
 
@@ -161,14 +164,15 @@ pnpm smoke                                        # 冒烟：短链全流程 + �
 Workers 版是基于原版 [bestnite/sub2clash](https://github.com/bestnite/sub2clash)（Go 版）
 的**完全重写**（原版 Go 代码完整保留在仓库根目录），目标是**行为等价**：API 契约（路径、
 方法、请求/响应格式、状态码）、错误文案（自有文案逐字移植）与 YAML 输出逐项
-对齐，Go 版全部测试已移植（解析器 93 例 + 转换管线 7 例 + 路由契约 21 例 +
-YAML/工具/国家匹配 37 例 = 158 例，全绿）。
+对齐，Go 版全部测试已移植（解析器 93 例 + 转换管线 14 例 + 路由契约 26 例 +
+YAML/工具/国家匹配 37 例 + 基础设施 32 例 + RenderDO 4 例 = 206 例，全绿）。
 
 差异集中在平台适配层：
 
 | 方面 | 原版（Go） | Workers 版（TypeScript） |
 | --- | --- | --- |
 | 运行形态 | 单二进制 / Docker 容器，自托管服务器 | Cloudflare Workers 边缘运行时，无服务器 |
+| 渲染管线 | 单进程内完成解析与序列化 | Worker 做 I/O（模板/订阅拉取、缓存、SSRF 守卫），纯计算渲染在 Durable Object（RenderDO），免费版可用 |
 | 短链存储 | SQLite（gorm，`data/sub2clash.db`，需卷持久化） | D1（单表 `short_links`，5 个点操作一一对应，强一致 + 原子主键） |
 | 订阅缓存 | `subs/` 目录文件缓存（sha256 文件名 + mtime） | Cache API（`caches.default`，`max-age` TTL 精确复刻缓存语义） |
 | 配置来源 | viper 配置文件 + 环境变量 | wrangler `vars` / `.dev.vars`（变量名不变） |
