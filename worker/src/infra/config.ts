@@ -2,6 +2,8 @@
 // vars / 环境变量（键名保持 SUB2CLASH_* 前缀兼容），默认值与 Go 版一致。
 // 死配置 address / request_max_file_size 不携带（见迁移文档 §4.4）。
 
+import type { RenderNamespaceLike } from '../do/types';
+
 export interface WorkerEnv {
   SUB2CLASH_META_TEMPLATE?: string;
   SUB2CLASH_CLASH_TEMPLATE?: string;
@@ -10,6 +12,8 @@ export interface WorkerEnv {
   SUB2CLASH_LOG_LEVEL?: string;
   SUB2CLASH_SHORT_LINK_LENGTH?: string;
   DB?: D1Database;
+  /** Render DO 绑定（wrangler.jsonc durable_objects；见 docs/worker-do-render-plan.md）。 */
+  RENDER_DO?: RenderNamespaceLike;
 }
 
 export interface WorkerConfig {

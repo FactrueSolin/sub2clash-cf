@@ -16,6 +16,15 @@
       "migrations_dir": "migrations"
     }
   ],
+  // 渲染管线 DO（docs/worker-do-render-plan.md §5.4）：Worker 做 I/O，RenderDO 做纯计算渲染。
+  // migrations 必须用 new_sqlite_classes：Free 计划只提供 SQLite 后端 DO
+  // （new_classes 创建的是 legacy KV 后端，Free 上不可用）。
+  "durable_objects": {
+    "bindings": [{ "name": "RENDER_DO", "class_name": "RenderDO" }]
+  },
+  "migrations": [
+    { "tag": "v1-render-do", "new_sqlite_classes": ["RenderDO"] }
+  ],
   "vars": {
     "SUB2CLASH_META_TEMPLATE": "https://raw.githubusercontent.com/bestnite/sub2clash/refs/heads/main/templates/template_meta.yaml",
     "SUB2CLASH_CLASH_TEMPLATE": "https://raw.githubusercontent.com/bestnite/sub2clash/refs/heads/main/templates/template_clash.yaml",

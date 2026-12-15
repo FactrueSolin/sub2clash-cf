@@ -12,11 +12,9 @@ import { randomString } from '../core/utils/random';
 import {
   serializeConvertConfig,
   deserializeConvertConfig,
-  CLASH,
-  CLASH_META,
   type ConvertConfig,
 } from '../core/model/convert-config';
-import { buildSub } from '../core/convert';
+import { renderSubscriptionResponse } from './render';
 import { textResponse, jsonResponse, msg } from './helpers';
 
 interface ShortLinkBody {
@@ -206,7 +204,7 @@ export function createShortLinkRoutes(): Hono<AppEnv> {
     if ('error' in ctx) {
       return textResponse(500, msg(ctx.error));
     }
-    const { config, store, coreDeps } = ctx;
+    const { store } = ctx;
     if (!store) {
       return textResponse(500, '数据库错误');
     }
@@ -246,49 +244,7 @@ export function createShortLinkRoutes(): Hono<AppEnv> {
       return textResponse(500, '数据库错误');
     }
 
-    let template = '';
-    if (shortLinkConfig.clashType === CLASH) {
-      template = config.clashTemplate;
-    } else if (shortLinkConfig.clashType === CLASH_META) {
-      template = config.metaTemplate;
-    }
-
-    let sub;
-    try {
-      sub = await buildSub(
-        shortLinkConfig.clashType,
-        shortLinkConfig,
-        template,
-        config.cacheExpire,
-        config.requestRetryTimes,
-        coreDeps,
-      );
-    } catch (e) {
-      return textResponse(500, msg(e));
-    }
-
-    const extraHeaders: Record<string, string> = {};
-    if (shortLinkConfig.subscriptions !== null && shortLinkConfig.subscriptions.length === 1) {
-      try {
-        const userInfoHeader = await coreDeps.fetchSubscriptionUserInfo(
-          shortLinkConfig.subscriptions[0],
-          'clash',
-          config.requestRetryTimes,
-        );
-        extraHeaders['subscription-userinfo'] = userInfoHeader;
-      } catch {
-        // 静默忽略（Go 同款）
-      }
-    }
-
-    try {
-      const body = shortLinkConfig.nodeList
-        ? sub.marshalNodeListYAML()
-        : sub.marshalYAML();
-      return textResponse(200, body, extraHeaders);
-    } catch (e) {
-      return textResponse(500, 'YAML序列化失败: ' + msg(e));
-    }
+    return renderSubscriptionResponse(ctx, shortLinkConfig);
   });
 
   // GET /short/:id：短链 → 配置 JSON（对应 GetRawConfUriHandler）

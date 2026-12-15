@@ -7,6 +7,11 @@
 //
 // 与 Go 版的结构差异：订阅拉取/用户信息 HEAD/日志通过 CoreDeps 注入
 //（Go 版是包级函数 + 文件缓存；Workers 上对应 Cache API + fetch，见 infra/）。
+//
+// Worker/DO 拆分（docs/worker-do-render-plan.md §4 方案一）：
+// - loadInputs：I/O 层（模板文本 + 订阅文本），跑在 Worker
+// - renderSub：纯计算渲染（解析/去重/分组/patch），可跑在 Durable Object
+// - buildSub：保留 Go 版入口形态的组合包装（= loadInputs + renderSub）
 
 import type { Document } from 'yaml';
 import { parseDocument, isMap, isSeq, isScalar } from 'yaml';
@@ -61,11 +66,24 @@ export interface CoreDeps {
   debug?: (message: string, fields?: Record<string, unknown>) => void;
 }
 
+/** 渲染所需的最小依赖（renderSub 纯计算，只需要日志）。 */
+export interface RenderDeps {
+  debug?: (message: string, fields?: Record<string, unknown>) => void;
+}
+
+/** Worker 侧 I/O 的产物：渲染所需的全部文本输入。 */
+export interface LoadedInputs {
+  /** 模板文本（内置模板查找或 URL 拉取已完成）。 */
+  templateText: string;
+  /** 订阅文本，与 query.subscriptions 一一对应（同序同长度）。 */
+  subscriptionTexts: string[];
+}
+
 function msg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-/** 对应 Go BuildSub：当前配置转换链路的核心入口。 */
+/** 对应 Go BuildSub：保留 Go 版入口形态的组合包装（loadInputs + renderSub）。 */
 export async function buildSub(
   clashType: number,
   query: ConvertConfig,
@@ -74,49 +92,108 @@ export async function buildSub(
   retryTimes: number,
   deps: CoreDeps,
 ): Promise<BuiltSub> {
+  const inputs = await loadInputs(query, template, cacheExpire, retryTimes, deps);
+  return renderSub(clashType, query, inputs, deps);
+}
+
+/**
+ * I/O 层（Worker 侧）：加载模板文本，再按 query.subscriptions 顺序预取全部订阅文本。
+ * 错误语义与 Go 版一致：模板加载失败 → TEMPLATE_LOAD_FAILED，订阅加载失败 → SUBSCRIPTION_LOAD_FAILED。
+ * 串行拉取（保持 Go 版顺序与「首错即止」语义）。
+ */
+export async function loadInputs(
+  query: ConvertConfig,
+  template: string,
+  cacheExpire: number,
+  retryTimes: number,
+  deps: CoreDeps,
+): Promise<LoadedInputs> {
   const log = deps.debug ?? (() => {});
 
-  // 1. 加载模板文档（对应 loadTemplateDocument）
-  let templateDoc: Document;
-  let templateBytes: string;
-  {
-    let t = template;
-    if (query.template !== '') {
-      t = query.template;
-    }
-    if (t.startsWith('http')) {
-      try {
-        templateBytes = await deps.loadSubscription(t, {
+  const templateText = await loadTemplateText(query, template, cacheExpire, retryTimes, deps, log);
+
+  const subscriptionTexts: string[] = [];
+  for (const subscriptionURL of query.subscriptions ?? []) {
+    try {
+      subscriptionTexts.push(
+        await deps.loadSubscription(subscriptionURL, {
           refresh: query.refresh,
           userAgent: query.userAgent,
           cacheExpire,
           retryTimes,
-        });
-      } catch (e) {
-        log('load template failed', { template: t, error: msg(e) });
-        throw newTemplateLoadError(t, e);
-      }
-    } else {
-      // Go：url.QueryUnescape(template) → LoadTemplate(unescape)
-      let unescaped: string;
-      try {
-        unescaped = goUnescape(t, 'query');
-      } catch (e) {
-        throw newTemplateLoadError(t, e);
-      }
-      try {
-        templateBytes = loadTemplate(unescaped);
-      } catch (e) {
-        log('load template failed', { template: t, error: msg(e) });
-        throw newTemplateLoadError(unescaped, e);
-      }
-    }
-    try {
-      templateDoc = parseYAMLDocument(templateBytes);
+        }),
+      );
     } catch (e) {
-      log('parse template yaml node failed', { error: msg(e) });
-      throw newTemplateParseError(templateBytes, e);
+      log('load subscription failed', { url: subscriptionURL, error: msg(e) });
+      throw newSubscriptionLoadError(subscriptionURL, e);
     }
+  }
+
+  return { templateText, subscriptionTexts };
+}
+
+/** 对应 Go loadTemplateDocument 的加载部分：URL 拉取或内置模板查找（不含 YAML 解析）。 */
+async function loadTemplateText(
+  query: ConvertConfig,
+  template: string,
+  cacheExpire: number,
+  retryTimes: number,
+  deps: CoreDeps,
+  log: (message: string, fields?: Record<string, unknown>) => void,
+): Promise<string> {
+  let t = template;
+  if (query.template !== '') {
+    t = query.template;
+  }
+  if (t.startsWith('http')) {
+    try {
+      return await deps.loadSubscription(t, {
+        refresh: query.refresh,
+        userAgent: query.userAgent,
+        cacheExpire,
+        retryTimes,
+      });
+    } catch (e) {
+      log('load template failed', { template: t, error: msg(e) });
+      throw newTemplateLoadError(t, e);
+    }
+  }
+  // Go：url.QueryUnescape(template) → LoadTemplate(unescape)
+  let unescaped: string;
+  try {
+    unescaped = goUnescape(t, 'query');
+  } catch (e) {
+    throw newTemplateLoadError(t, e);
+  }
+  try {
+    return loadTemplate(unescaped);
+  } catch (e) {
+    log('load template failed', { template: t, error: msg(e) });
+    throw newTemplateLoadError(unescaped, e);
+  }
+}
+
+/**
+ * 纯计算渲染（无 I/O；可运行在 Worker 或 Durable Object 内）：
+ * 模板 YAML 解析 → overlay 提取 → 订阅解析/标准化 → 国家分组 → 合并 → 规则 patch → 写回模板树。
+ * 输入由 loadInputs 备好；错误语义与 Go BuildSub 一致。
+ */
+export function renderSub(
+  clashType: number,
+  query: ConvertConfig,
+  inputs: LoadedInputs,
+  deps: RenderDeps = {},
+): BuiltSub {
+  const log = deps.debug ?? (() => {});
+
+  // 1. 解析模板文档（对应 loadTemplateDocument 的解析部分）
+  let templateDoc: Document;
+  const templateBytes = inputs.templateText;
+  try {
+    templateDoc = parseYAMLDocument(templateBytes);
+  } catch (e) {
+    log('parse template yaml node failed', { error: msg(e) });
+    throw newTemplateParseError(templateBytes, e);
   }
 
   // 2. 提取模板叠加层（对应 extractTemplateOverlay）
@@ -129,7 +206,7 @@ export async function buildSub(
   }
 
   // 3. 汇总节点（对应 collectQueryProxies）
-  let proxyList = await collectQueryProxies(query, cacheExpire, retryTimes, deps);
+  let proxyList = collectQueryProxies(query, inputs.subscriptionTexts, deps);
 
   // 4. 标准化（对应 normalizeProxyList）
   proxyList = normalizeProxyList(query, proxyList);
@@ -312,15 +389,33 @@ function decodeStringList(node: import('yaml').Node): string[] {
 
 // --- 节点汇总与标准化 ---
 
-async function collectQueryProxies(
+function collectQueryProxies(
   query: ConvertConfig,
-  cacheExpire: number,
-  retryTimes: number,
-  deps: CoreDeps,
-): Promise<Proxy[]> {
+  subscriptionTexts: string[],
+  deps: RenderDeps,
+): Proxy[] {
+  const subscriptions = query.subscriptions ?? [];
+  if (subscriptionTexts.length !== subscriptions.length) {
+    // loadInputs 契约：文本与 URL 一一对应；数量不符说明调用方（Worker↔DO 边界）传错
+    throw new Error('subscriptionTexts 数量与 subscriptions 不匹配');
+  }
+
   const proxyList: Proxy[] = [];
-  for (const subUrl of query.subscriptions ?? []) {
-    const newProxies = await loadSubscriptionProxies(query, subUrl, cacheExpire, retryTimes, deps);
+  for (let i = 0; i < subscriptions.length; i++) {
+    const subUrl = subscriptions[i];
+    const newProxies = parseSubscriptionProxies(subscriptionTexts[i], query.useUDP, subUrl, deps);
+
+    // 订阅 URL 的 # 后缀作为节点名前缀（Go：loadSubscriptionProxies）
+    let subName = '';
+    if (subUrl.includes('#')) {
+      subName = subUrl.slice(subUrl.lastIndexOf('#') + 1);
+    }
+    if (subName !== '') {
+      for (const proxy of newProxies) {
+        proxy.subName = subName;
+      }
+    }
+
     proxyList.push(...newProxies);
   }
   if (query.proxies !== null && query.proxies.length !== 0) {
@@ -328,42 +423,6 @@ async function collectQueryProxies(
     proxyList.push(...p);
   }
   return proxyList;
-}
-
-async function loadSubscriptionProxies(
-  query: ConvertConfig,
-  subscriptionURL: string,
-  cacheExpire: number,
-  retryTimes: number,
-  deps: CoreDeps,
-): Promise<Proxy[]> {
-  let data: string;
-  try {
-    data = await deps.loadSubscription(subscriptionURL, {
-      refresh: query.refresh,
-      userAgent: query.userAgent,
-      cacheExpire,
-      retryTimes,
-    });
-  } catch (e) {
-    deps.debug?.('load subscription failed', { url: subscriptionURL, error: msg(e) });
-    throw newSubscriptionLoadError(subscriptionURL, e);
-  }
-
-  let subName = '';
-  if (subscriptionURL.includes('#')) {
-    subName = subscriptionURL.slice(subscriptionURL.lastIndexOf('#') + 1);
-  }
-
-  const newProxies = parseSubscriptionProxies(data, query.useUDP, subscriptionURL, deps);
-
-  if (subName !== '') {
-    for (const proxy of newProxies) {
-      proxy.subName = subName;
-    }
-  }
-
-  return newProxies;
 }
 
 /**
@@ -374,7 +433,7 @@ function parseSubscriptionProxies(
   data: string,
   useUDP: boolean,
   subscriptionURL: string,
-  deps: CoreDeps,
+  deps: RenderDeps,
 ): Proxy[] {
   // 1. Clash YAML（对应 yaml.Unmarshal(data, &proxyListDoc)）
   const yamlResult = tryParseClashYAMLProxies(data);

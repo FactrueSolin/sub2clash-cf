@@ -20,9 +20,12 @@ import { fetchSubscriptionUserInfo } from './infra/http';
 import type { CoreDeps } from './core/convert';
 import { createConvertRoutes } from './routes/convert';
 import { createShortLinkRoutes } from './routes/short-link';
+import { createRenderClient } from './do/client';
 import { textResponse, msg } from './routes/helpers';
 
 export type { AppEnv } from './context';
+// DO 类必须从入口模块导出（wrangler durable_objects 绑定按类名解析）。
+export { RenderDO } from './do/render';
 
 /** 可注入的依赖覆盖（测试用假实现；生产路径走 infra 真实实现）。 */
 export interface AppOverrides {
@@ -58,7 +61,9 @@ export function createApp(overrides: AppOverrides = {}): Hono<AppEnv> {
           overrides.fetchSubscriptionUserInfo ?? fetchSubscriptionUserInfo,
         debug: logger.debug,
       };
-      c.set('app', { config, logger, store, coreDeps });
+      // 渲染管线入口：Worker 侧 I/O（loadInputs）在本进程，纯计算渲染在 RenderDO
+      const render = createRenderClient(c.env.RENDER_DO);
+      c.set('app', { config, logger, store, coreDeps, render });
     } catch (e) {
       // 配置非法（Go 版启动时 panic）；中间件降级为 info 日志，路由返回 500
       c.set('app', { error: e });

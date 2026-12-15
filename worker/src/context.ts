@@ -4,10 +4,18 @@ import type { WorkerConfig, WorkerEnv } from './infra/config';
 import type { Logger } from './infra/logger';
 import type { ShortLinkStore } from './infra/store';
 import type { CoreDeps } from './core/convert';
+import type { RenderFn } from './do/types';
 
 export type AppContext =
-  | { config: WorkerConfig; logger: Logger; store: ShortLinkStore | null; coreDeps: CoreDeps; error?: never }
-  | { error: unknown; config?: never; logger?: never; store?: never; coreDeps?: never };
+  | {
+      config: WorkerConfig;
+      logger: Logger;
+      store: ShortLinkStore | null;
+      coreDeps: CoreDeps;
+      render: RenderFn;
+      error?: never;
+    }
+  | { error: unknown; config?: never; logger?: never; store?: never; coreDeps?: never; render?: never };
 
 /** Hono 环境类型：路由工厂与入口共用。 */
 export type AppEnv = {

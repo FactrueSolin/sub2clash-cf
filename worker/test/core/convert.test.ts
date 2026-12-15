@@ -3,8 +3,9 @@
 
 import { describe, it, expect, afterEach } from 'vitest';
 import { parse as parseYaml } from 'yaml';
-import { buildSub } from '../../src/core/convert';
+import { buildSub, loadInputs, renderSub } from '../../src/core/convert';
 import { setTestTemplate } from '../../src/core/template';
+import { isErrorCode } from '../../src/core/errors';
 import type { ConvertConfig } from '../../src/core/model/convert-config';
 import type { CoreDeps } from '../../src/core/convert';
 
@@ -278,5 +279,122 @@ proxy-groups:
     const proxies = doc['proxies'] as Record<string, unknown>[];
     expect(proxies).toHaveLength(2); // 模板 + 生成
     expect(proxies[0]['future-proxy-field']).toBe('keep'); // 来自最终树
+  });
+});
+
+// --- Worker/DO 拆分（docs/worker-do-render-plan.md §5.4）：loadInputs（I/O）+ renderSub（纯计算） ---
+
+const SPLIT_TEMPLATE = `mixed-port: 7890
+proxies:
+proxy-groups:
+  - name: 节点选择
+    type: select
+    proxies:
+      - <all>
+      - DIRECT
+rules:
+  - MATCH,节点选择
+`;
+
+const SUB_URL_A = 'https://example.com/a.txt';
+const SUB_URL_B = 'https://example.com/b.txt#附名';
+// 与 Go 版一致：订阅文本走 base64 → URI 列表回退链（纯文本 URI 不会匹配前缀正则，因前缀已含 ://）
+const SUB_DATA_A = Buffer.from('ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ=@127.0.0.1:8080#NodeA').toString('base64');
+const SUB_DATA_B = Buffer.from('ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ=@127.0.0.1:8081#NodeB').toString('base64');
+
+function urlDeps(handler: (url: string) => string): CoreDeps {
+  return {
+    loadSubscription: async (url) => handler(url),
+    fetchSubscriptionUserInfo: async () => {
+      throw new Error('unused');
+    },
+  };
+}
+
+describe('loadInputs（Worker 侧 I/O）', () => {
+  it('URL 模板 + 按序预取订阅文本', async () => {
+    const calls: string[] = [];
+    const deps = urlDeps((url) => {
+      calls.push(url);
+      if (url === 'https://example.com/tpl.yaml') return SPLIT_TEMPLATE;
+      if (url === SUB_URL_A) return SUB_DATA_A;
+      if (url === SUB_URL_B) return SUB_DATA_B;
+      throw new Error('unexpected url: ' + url);
+    });
+    const query = baseQuery({
+      template: 'https://example.com/tpl.yaml',
+      subscriptions: [SUB_URL_A, SUB_URL_B],
+      proxies: [],
+    });
+
+    const inputs = await loadInputs(query, '', 0, 0, deps);
+
+    expect(calls).toEqual(['https://example.com/tpl.yaml', SUB_URL_A, SUB_URL_B]);
+    expect(inputs.templateText).toBe(SPLIT_TEMPLATE);
+    expect(inputs.subscriptionTexts).toEqual([SUB_DATA_A, SUB_DATA_B]);
+  });
+
+  it('内置模板：query.template 优先于缺省 template 参数；无订阅时 texts 为空', async () => {
+    setTestTemplate('split_a.yaml', SPLIT_TEMPLATE);
+    const inputs = await loadInputs(baseQuery({ template: 'split_a.yaml' }), 'template_clash.yaml', 0, 0, NO_NETWORK_DEPS);
+    expect(inputs.templateText).toBe(SPLIT_TEMPLATE);
+    expect(inputs.subscriptionTexts).toEqual([]);
+  });
+
+  it('模板 URL 加载失败 → TEMPLATE_LOAD_FAILED', async () => {
+    const deps = urlDeps((url) => {
+      throw new Error('net down: ' + url);
+    });
+    const query = baseQuery({ template: 'https://example.com/tpl.yaml' });
+    const err = await loadInputs(query, '', 0, 0, deps).catch((e) => e);
+    expect(isErrorCode(err, 'TEMPLATE_LOAD_FAILED')).toBe(true);
+    expect((err as Error).message).toContain('https://example.com/tpl.yaml');
+  });
+
+  it('订阅加载失败 → SUBSCRIPTION_LOAD_FAILED（保留 URL）', async () => {
+    setTestTemplate('split_b.yaml', SPLIT_TEMPLATE);
+    const deps = urlDeps(() => {
+      throw new Error('net down');
+    });
+    const query = baseQuery({ template: 'split_b.yaml', subscriptions: [SUB_URL_A], proxies: [] });
+    const err = await loadInputs(query, '', 0, 0, deps).catch((e) => e);
+    expect(isErrorCode(err, 'SUBSCRIPTION_LOAD_FAILED')).toBe(true);
+    expect((err as Error).message).toContain(SUB_URL_A);
+  });
+});
+
+describe('renderSub（纯计算渲染）', () => {
+  it('与 buildSub 输出逐字一致（含 # 后缀订阅名）', async () => {
+    setTestTemplate('split_c.yaml', SPLIT_TEMPLATE);
+    const deps = urlDeps((url) => (url === SUB_URL_A ? SUB_DATA_A : SUB_DATA_B));
+    const query = baseQuery({
+      template: 'split_c.yaml',
+      subscriptions: [SUB_URL_A, SUB_URL_B],
+      proxies: [],
+    });
+
+    const viaBuild = await buildSub(1, query, 'split_c.yaml', 0, 0, deps);
+    const inputs = await loadInputs(query, 'split_c.yaml', 0, 0, deps);
+    const viaRender = renderSub(1, query, inputs);
+
+    expect(viaRender.marshalYAML()).toBe(viaBuild.marshalYAML());
+    expect(viaRender.marshalYAML()).toContain('name: 附名 NodeB');
+  });
+
+  it('模板 YAML 非法 → TEMPLATE_PARSE_FAILED', () => {
+    let err: unknown;
+    try {
+      renderSub(1, baseQuery(), { templateText: 'proxies: [unclosed', subscriptionTexts: [] });
+    } catch (e) {
+      err = e;
+    }
+    expect(isErrorCode(err, 'TEMPLATE_PARSE_FAILED')).toBe(true);
+  });
+
+  it('subscriptionTexts 数量不匹配 → 抛错（Worker↔DO 边界契约）', () => {
+    const query = baseQuery({ subscriptions: [SUB_URL_A], proxies: [] });
+    expect(() =>
+      renderSub(1, query, { templateText: SPLIT_TEMPLATE, subscriptionTexts: [] }),
+    ).toThrow('subscriptionTexts 数量与 subscriptions 不匹配');
   });
 });

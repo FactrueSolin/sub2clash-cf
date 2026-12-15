@@ -4,6 +4,9 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { createApp } from '../../src/index';
 import { encodeBase64 } from '../../src/core/utils/base64';
+import { RenderDO } from '../../src/do/render';
+import type { RenderNamespaceLike, RenderRequest, RenderResult } from '../../src/do/types';
+import type { WorkerEnv } from '../../src/infra/config';
 import type { D1Database } from '@cloudflare/workers-types';
 
 // --- 假 D1：解释 store.ts 的 5 条 SQL ---
@@ -92,11 +95,33 @@ function makeApp(d1: FakeD1) {
   }).fetch;
 }
 
+// --- 假 RenderDO 绑定 ---
+// 进程内把 stub.render 直接路由到给定的渲染函数（默认是真 RenderDO）：
+// Worker→DO 的平台一跳由同构的 namespace/stub 对象替代，路由契约与渲染结果都走真实代码。
+
+function makeRenderNamespace(
+  render: (request: RenderRequest) => Promise<RenderResult>,
+): RenderNamespaceLike {
+  return {
+    idFromName: (name: string) => name as unknown as DurableObjectId,
+    get: () => ({ render }),
+  };
+}
+
+function makeRenderDO(): RenderDO {
+  return new RenderDO({} as DurableObjectState, {});
+}
+
 let d1: FakeD1;
 let fetchApp: ReturnType<typeof makeApp>;
 
-function envOf(d1Instance: FakeD1) {
-  return { DB: d1Instance as unknown as D1Database };
+function envOf(d1Instance: FakeD1, overrides: Partial<WorkerEnv> = {}): WorkerEnv {
+  const renderDO = makeRenderDO();
+  return {
+    DB: d1Instance as unknown as D1Database,
+    RENDER_DO: makeRenderNamespace((request) => renderDO.render(request)),
+    ...overrides,
+  };
 }
 
 function configParam(config: Record<string, unknown>): string {
@@ -336,5 +361,84 @@ describe('GET /convert/:config', () => {
     expect(res.status).toBe(200);
     const yaml = await res.text();
     expect(yaml).not.toContain('name: Sub Node');
+  });
+});
+
+describe('Worker → RenderDO 边界', () => {
+  it('Worker 先完成 I/O：模板文本与订阅文本交给 DO', async () => {
+    let captured: RenderRequest | undefined;
+    const env = envOf(d1, {
+      RENDER_DO: makeRenderNamespace(async (request) => {
+        captured = request;
+        return { ok: true, body: 'rendered\n' };
+      }),
+    });
+    const res = await fetchApp(
+      new Request(`http://localhost/convert/${configParam(BASE_CONFIG)}`),
+      env,
+    );
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe('rendered\n');
+    expect(captured?.templateText).toBe(TEST_TEMPLATE);
+    expect(captured?.subscriptionTexts).toEqual([SUB_CONTENT]);
+    expect(captured?.clashType).toBe(BASE_CONFIG.clashType);
+  });
+
+  it("RenderResult kind='build' → 500 + 错误文案", async () => {
+    const env = envOf(d1, {
+      RENDER_DO: makeRenderNamespace(async () => ({ ok: false, kind: 'build', message: 'boom' })),
+    });
+    const res = await fetchApp(
+      new Request(`http://localhost/convert/${configParam(BASE_CONFIG)}`),
+      env,
+    );
+    expect(res.status).toBe(500);
+    expect(await res.text()).toBe('boom');
+  });
+
+  it("RenderResult kind='marshal' → 500 + 'YAML序列化失败: ' 前缀", async () => {
+    const env = envOf(d1, {
+      RENDER_DO: makeRenderNamespace(async () => ({ ok: false, kind: 'marshal', message: 'bad yaml' })),
+    });
+    const res = await fetchApp(
+      new Request(`http://localhost/convert/${configParam(BASE_CONFIG)}`),
+      env,
+    );
+    expect(res.status).toBe(500);
+    expect(await res.text()).toBe('YAML序列化失败: bad yaml');
+  });
+
+  it('RENDER_DO 绑定缺失 → 500（仅渲染路由受影响）', async () => {
+    const res = await fetchApp(
+      new Request(`http://localhost/convert/${configParam(BASE_CONFIG)}`),
+      envOf(d1, { RENDER_DO: undefined }),
+    );
+    expect(res.status).toBe(500);
+    expect(await res.text()).toBe('RENDER_DO binding is not configured');
+
+    // 短链 CRUD（不涉及渲染）仍正常
+    const created = await fetchApp(
+      new Request('http://localhost/short', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ config: BASE_CONFIG, password: 'p', id: 'no-render' }),
+      }),
+      envOf(d1, { RENDER_DO: undefined }),
+    );
+    expect(created.status).toBe(200);
+  });
+
+  it('DO 渲染抛异常 → 500 + 错误文案', async () => {
+    const env = envOf(d1, {
+      RENDER_DO: makeRenderNamespace(async () => {
+        throw new Error('DO overloaded');
+      }),
+    });
+    const res = await fetchApp(
+      new Request(`http://localhost/convert/${configParam(BASE_CONFIG)}`),
+      env,
+    );
+    expect(res.status).toBe(500);
+    expect(await res.text()).toBe('DO overloaded');
   });
 });
