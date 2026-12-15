@@ -1,6 +1,5 @@
 // 部署 runbook 见 docs/refactor-cloudflare-workers.md §4.7。
-// database_id 在首次部署前用 `wrangler d1 create sub2clash` 的返回值替换；
-// 本地 `wrangler dev` 使用本地 D1（.wrangler/state），占位 id 即可运行。
+// 本地 `wrangler dev` 使用本地 D1（.wrangler/state）；database_id 为线上 `sub2clash` 库。
 {
   "name": "sub2clash",
   "main": "src/index.ts",
@@ -12,7 +11,7 @@
     {
       "binding": "DB",
       "database_name": "sub2clash",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "6708b71e-fd3d-4f4d-9287-d21baf4831a9",
       "migrations_dir": "migrations"
     }
   ],

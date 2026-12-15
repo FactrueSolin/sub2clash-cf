@@ -3,10 +3,12 @@
 // 薄壳：只做 renderSub + marshal（nodeList 分支），并按阶段把异常转为 RenderResult。
 // 零状态（不读写 ctx.storage）、零出站 fetch → hibernation / eviction 无副作用。
 //
-// 不继承 `cloudflare:workers` 的 DurableObject 基类：workerd 的 DO 约定就是
-// constructor(ctx, env) + 公开方法即 RPC 方法（wrangler dev 已验证）；不依赖该模块可让
-// vitest（node 环境）直接 import 本类做进程内测试（路由测试用真 RenderDO 充当假 DO，见 §6）。
+// 必须 extends `cloudflare:workers` 的 DurableObject：线上 workerd 的 RPC 分发要求
+// 类继承该基类（不继承时本地 wrangler dev 能跑，但线上调用报
+// “does not support RPC, because its class was not declared with extends DurableObject”）。
+// vitest（node 环境）无此模块，由 vitest.config.ts 的 alias 指向 test/stubs/cloudflare-workers.ts。
 
+import { DurableObject } from 'cloudflare:workers';
 import { renderSub } from '../core/convert';
 import { loadConfig, type WorkerEnv } from '../infra/config';
 import { createLogger, type Logger } from '../infra/logger';
@@ -16,10 +18,11 @@ function msg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-export class RenderDO {
+export class RenderDO extends DurableObject<WorkerEnv> {
   private readonly log: Logger;
 
-  constructor(_ctx: DurableObjectState, env: WorkerEnv) {
+  constructor(ctx: DurableObjectState, env: WorkerEnv) {
+    super(ctx, env);
     // 日志级别与 Worker 同源（SUB2CLASH_LOG_LEVEL）
     this.log = createLogger(loadConfig(env).logLevel);
   }

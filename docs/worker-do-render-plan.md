@@ -193,7 +193,7 @@ export type RenderResult =
 ```
 
    注意：顶层 `migrations` 是 DO class 迁移配置，与 `d1_databases[].migrations_dir`（D1 SQL 迁移，`worker/migrations/`）是两回事。**必须用 `new_sqlite_classes` 而非 `new_classes`**（实现时核实）：`new_classes` 创建 legacy KV 后端命名空间，而 Free 计划只提供 SQLite 后端 DO（wrangler 会以 `free_tier_requires_sqlite` 类错误拒绝）。`limits.cpu_ms` 默认 30 s 已够用，不显式设置。
-   **DO 类不继承 `cloudflare:workers` 的 `DurableObject` 基类**：workerd 的 DO 约定即 `constructor(ctx, env)` + 公开方法 = RPC 方法（`wrangler dev` 本地实测通过）；不依赖该模块可让 vitest 直接 import `RenderDO` 做进程内测试（§6）。
+   **DO 类必须 `extends` `cloudflare:workers` 的 `DurableObject` 基类**（2026-12-15 线上部署实测纠正）：不继承时本地 `wrangler dev`/miniflare 能跑，但线上 RPC 调用报 `The receiving Durable Object does not support RPC, because its class was not declared with 'extends DurableObject'`。vitest（node 环境）无此模块，由 `vitest.config.ts` 的 `resolve.alias` 指向 `test/stubs/cloudflare-workers.ts`（空基类替身；类型检查仍用 `@cloudflare/workers-types` 真实声明）。
    `wrangler` 同时支持更声明式的 `exports` 字段（`{ "RenderDO": { "type": "durable-object", "storage": "sqlite" } }`，与 `migrations` 互斥）；本实现沿用 `migrations` 路径。
 7. **Smart Placement**（可选）：`placement: { mode: "smart" }` 可把 Worker 摆到 DO 附近，减少 Worker↔DO 一跳；Free 可用性文档未写明，M4 验证后再决定。本应用（Clash 客户端偶发拉配置）对延迟不敏感，默认不加。
 8. **类型**：未跑 `cf-typegen`——workers-types 版本差异大，沿用仓内 `CacheLike` 做法，在 `do/types.ts` 自建最小结构类型（`RenderNamespaceLike` / `RenderStubLike`），`WorkerEnv.RENDER_DO` 用它；无需生成文件。
@@ -214,7 +214,7 @@ export type RenderResult =
 | --- | --- | --- |
 | 领域逻辑 | 现有 vitest 测试（拆分前 190 个） | `buildSub` 包装保证零改动；新增 `loadInputs`（URL 模板/内置模板/两种加载失败）与 `renderSub`（与 buildSub 逐字一致/模板解析失败/文本数量不匹配）单测 |
 | 路由 | routes.test.ts | env 注入假 `RENDER_DO` 绑定：默认把 `stub.render` 直接在进程内接到真 `RenderDO`（同时验证接线与真实渲染）；错误映射用固定返回值的假 stub |
-| DO 壳 | `test/do/render.test.ts` | 因 RenderDO 不依赖 `cloudflare:workers`，可直测：成功 YAML、nodeList、build 错误不抛异常、日志级别构造 |
+| DO 壳 | `test/do/render.test.ts` | RenderDO 继承 `cloudflare:workers` 的 `DurableObject`（RPC 必需），vitest 通过 `resolve.alias` 用空基类替身；可直测：成功 YAML、nodeList、build 错误不抛异常、日志级别构造 |
 | 本地全链路 | `scripts/smoke.mjs`（未改） | wrangler dev + 本地 D1 + 沙盒 DO 全程跑通；二次请求缓存命中（缓存在 Worker，行为未变） |
 | 平台行为 | M4 生产验证 | wrangler dev（miniflare）不执行 CPU 限额/配额；DO CPU > Worker 已确认（事实 #3/#4），此类行为由 M4 生产观测兜底 |
 
@@ -225,7 +225,7 @@ export type RenderResult =
 | M1 管线拆分 | `core/convert.ts` 拆 `loadInputs`/`renderSub`，`buildSub` 改组合包装；补直接单测 | 现有测试全绿；新单测绿；`pnpm typecheck` 过 | 1 天 | ✅ |
 | M2 DO 接线 | `do/types.ts` + `do/client.ts` + `do/render.ts`；`/convert/:config` 与 `/s/:id` 改走 RPC；`routes/render.ts` 公共响应组装；wrangler.jsonc 绑定 + migration；路由测试注入假绑定 | `pnpm test` 全绿；`wrangler dev` 本地全链路跑通（含 DO） | 1 天 | ✅ |
 | M3 本地验证 | `smoke.mjs` 全流程 + 缓存命中验证 + 错误路径文案抽查 | 冒烟全过；二次请求缓存命中（52ms）；400/401/500 文案与现状逐字一致 | 0.5 天 | ✅ |
-| M4 部署验证 | 部署到 Free 账户；生产全链路验证；观测 DO 配额/耗时；更新文档（本文件 §2/§9、总计划 §5 决策点与 runbook 增补 DO 章节）；决定 Smart Placement | §7.1 清单全过；DO 日配额观测一周无超限风险；文档一致 | 0.5–1 天 | ⬜（需 CF 凭据） |
+| M4 部署验证 | 部署到 Free 账户；生产全链路验证；观测 DO 配额/耗时；更新文档（本文件 §2/§9、总计划 §5 决策点与 runbook 增补 DO 章节）；决定 Smart Placement | §7.1 清单全过；DO 日配额观测一周无超限风险；文档一致 | 0.5–1 天 | 🔶 已部署（2026-12-15，线上冒烟通过）；配额观测与总计划文档待办 |
 
 合计约 **3–4 天**。平台限额前提已确认（事实 #3/#4），无探测闸门；生产验证若出现 CPU 超限/配额错误 → 回退方案三（Paid）。
 
@@ -271,7 +271,7 @@ export type RenderResult =
 - 双轨期：若 Go 版仍在双轨期（总计划 M4 未收尾），极端情况下可切回 Go 版部署。
 - DO 资源清理：回滚后如需彻底移除 DO class，追加一条清空 `new_sqlite_classes` 的 migration；不删除也无副作用（Free 配额 100 classes/账户）。
 
-## 11. 实现记录（M1–M3，2026-12-15）
+## 11. 实现记录（M1–M4，2026-12-15）
 
 **验证证据**：
 
@@ -283,10 +283,17 @@ export type RenderResult =
 **实现时发现/决定的点**（均已回写上文）：
 
 1. wrangler 的 `migrations` 必须用 `new_sqlite_classes`（非 `new_classes`）才能在 Free 上创建 DO（§5.4.6）；`wrangler` 同时支持新的声明式 `exports` 字段，未采用。
-2. `RenderDO` 不继承 `cloudflare:workers` 的 `DurableObject`，仍可作 RPC DO 运行（wrangler dev 实测）；换得 vitest 可直测。
+2. `RenderDO` 最初写成不继承 `DurableObject` 的普通类（vitest 可直测），现已改为 `extends DurableObject<WorkerEnv>`（线上 RPC 必需，见 §5.4.6）；vitest 用 `resolve.alias` 替身保持可直测。
 3. 将 `/convert` 与 `/s/:id` 的渲染尾部组装合并到 `routes/render.ts`（原先两处逐行重复，拆出 loadInputs/render 后会变成四份重复）。（纯重构，行为不变）
 4. 订阅文本约定为 `query.subscriptions` 同长同序；`renderSub` 对数量不匹配显式报错（Worker↔DO 边界契约）。
 5. 未跑 `cf-typegen`（自建最小结构类型，同 `CacheLike`）；`limits.cpu_ms` 不需设置。
 6. 测试注意：按 Go 版既有行为，纯文本 URI 订阅不被前缀正则匹配（前缀自带 `://`），会落到 base64 分支失败；测试订阅体必须用 base64（同 routes.test）。已按此对齐，未改行为。
 
-**未完成**：M4（需 CF 凭据）：`wrangler deploy` 到 Free 账户、真实模板拉取/缓存/HEAD 验证、DO 配额与耗时观测、更新总计划 §5 决策点与 runbook。
+**未完成**：总计划文档（§5 决策点与 runbook 增补 DO 章节）；DO 配额与耗时的长期观测。
+
+### 11.1 线上部署记录（2026-12-15）
+
+- `worker/wrangler.jsonc` 的 `database_id` 填入线上库 `sub2clash`（`6708b71e-fd3d-4f4d-9287-d21baf4831a9`；线上 D1 已有 `0001_init.sql` 迁移，无需再跑）。
+- `wrangler deploy` → `https://sub2clash.actrue.workers.dev`（版本 `550dd55a`，Worker 启动 2ms，上传 1006 KiB / gzip 161 KiB）。部署时 Cloudflare 提示 `workers_dev` 未在配置中而默认开启，同时默认开启 Preview URLs（目前保持默认）。
+- 首次部署暴露一个**本地无法复现的差异**：不继承 `DurableObject` 的普通类 DO 在 miniflare/wrangler dev 下能跑 RPC，但线上报 `does not support RPC…`（`/convert` 500）。修复：`RenderDO extends DurableObject<WorkerEnv>`（`super(ctx, env)`）+ vitest alias 替身；重新部署后正常。上线后首次请求需等版本切换完成（旧实例短暂仍响应 500）。
+- 线上冒烟（curl，经本机代理）：`GET /` 200 html；`GET /convert` 200 且 446,886 字节（经 RenderDO）；`nodeList` 200 仅 proxies；坏模板 500 `TEMPLATE_LOAD_FAILED`；坏 config 400；短链 POST → GET `/s/:id`（D1 + DO，446,880 字节）→ DELETE 200 → 删除后 401；测试短链已清理。
